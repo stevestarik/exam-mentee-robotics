@@ -1,0 +1,85 @@
+name: Rollback ECS Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "SemVer image tag to roll back to (leave empty for previous ECS revision)"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: eu-west-2
+  ECR_REPOSITORY: hello-world-app
+  ECS_CLUSTER: hello-world-cluster
+  ECS_SERVICE: hello-world-service
+  ECS_TASK_DEFINITION: hello-world-task
+  CONTAINER_NAME: hello-world-container
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::030454160336:role/exam-github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Roll back to previous ECS revision
+        if: ${{ inputs.version == '' }}
+        run: |
+          CURRENT_ARN=$(aws ecs describe-services \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }} \
+            --query 'services[0].taskDefinition' \
+            --output text)
+          CURRENT_REV=${CURRENT_ARN##*:}
+          PREV_REV=$((CURRENT_REV - 1))
+          if [ "$PREV_REV" -lt 1 ]; then
+            echo "No previous revision to roll back to."
+            exit 1
+          fi
+          TARGET_TD="${{ env.ECS_TASK_DEFINITION }}:${PREV_REV}"
+          echo "Rolling back from revision $CURRENT_REV to $TARGET_TD"
+          aws ecs update-service \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --service ${{ env.ECS_SERVICE }} \
+            --task-definition "$TARGET_TD"
+          aws ecs wait services-stable \
+            --cluster ${{ env.ECS_CLUSTER }} \
+            --services ${{ env.ECS_SERVICE }}
+
+      - name: Login to Amazon ECR
+        if: ${{ inputs.version != '' }}
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Download current ECS task definition
+        if: ${{ inputs.version != '' }}
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.ECS_TASK_DEFINITION }} \
+            --query taskDefinition > task-definition.json
+
+      - name: Render task definition with target version
+        if: ${{ inputs.version != '' }}
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER_NAME }}
+          image: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ inputs.version }}
+
+      - name: Deploy target version to ECS
+        if: ${{ inputs.version != '' }}
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
